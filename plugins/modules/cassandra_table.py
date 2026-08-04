@@ -495,7 +495,7 @@ def main():
             ssl_ca_certs=dict(type='str', default=''),
             ssl_client_cert=dict(type='str', default=''),
             ssl_client_cert_key=dict(type='str', default=''),
-            ssl_client_cert_pass=dict(type='str', default=''),
+            ssl_client_cert_pass=dict(type='str', default='', no_log=True),
             login_host=dict(type='list', elements='str'),
             login_port=dict(type='int', default=9042),
             name=dict(type='str', required=True),
