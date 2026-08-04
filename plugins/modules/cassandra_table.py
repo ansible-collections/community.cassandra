@@ -332,7 +332,7 @@ except Exception:
     }
 
 try:
-    from ssl import SSLContext, PROTOCOL_TLS
+    from ssl import SSLContext, PROTOCOL_TLS_CLIENT
     import ssl as ssl_lib
     HAS_SSL_LIBRARY = True
 except Exception:
@@ -587,7 +587,7 @@ def main():
             )
         ssl_context = None
         if ssl is True:
-            ssl_context = SSLContext(PROTOCOL_TLS)
+            ssl_context = SSLContext(PROTOCOL_TLS_CLIENT)
             ssl_context.verify_mode = getattr(ssl_lib, module.params['ssl_cert_reqs'])
             if ssl_cert_reqs in ('CERT_REQUIRED', 'CERT_OPTIONAL'):
                 ssl_context.load_verify_locations(module.params['ssl_ca_certs'])
