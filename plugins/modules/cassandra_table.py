@@ -38,6 +38,18 @@ options:
       (required when ssl_cert_reqs is set to CERT_OPTIONAL or CERT_REQUIRED)
     type: str
     default: ''
+  ssl_client_cert:
+    type: str
+    description: The client SSL file.
+    default: ''
+  ssl_client_cert_key:
+    type: str
+    description: The client SSL key file. Not needed if you use bundled PEM file in `ssl_client_cert`
+    default: ''
+  ssl_client_cert_pass:
+    type: str
+    description: The client SSL key file password.
+    default: ''
   login_host:
     description: The Cassandra hostname.
     type: list
@@ -481,6 +493,9 @@ def main():
                                         'CERT_OPTIONAL',
                                         'CERT_REQUIRED']),
             ssl_ca_certs=dict(type='str', default=''),
+            ssl_client_cert=dict(type='str', default=''),
+            ssl_client_cert_key=dict(type='str', default=''),
+            ssl_client_cert_pass=dict(type='str', default=''),
             login_host=dict(type='list', elements='str'),
             login_port=dict(type='int', default=9042),
             name=dict(type='str', required=True),
@@ -531,6 +546,9 @@ def main():
 
     ssl_cert_reqs = module.params['ssl_cert_reqs']
     ssl_ca_certs = module.params['ssl_ca_certs']
+    ssl_client_cert = module.params['ssl_client_cert']
+    ssl_client_cert_key = module.params['ssl_client_cert_key']
+    ssl_client_cert_pass = module.params['ssl_client_cert_pass']
 
     if ssl_cert_reqs in ('CERT_REQUIRED', 'CERT_OPTIONAL') and ssl_ca_certs == '':
         msg = ("When verify mode is set to CERT_REQUIRED or CERT_OPTIONAL"
@@ -544,6 +562,14 @@ def main():
     if is_type is False and state == "present":
         if columns is None or primary_key is None:
             module.fail_json(msg="Both columns and primary_key must be specified when creating a table")
+
+    if ssl_client_cert != '' and os.path.exists(ssl_client_cert) is not True:
+        msg = ("ssl_client_cert certificate: File not found")
+        module.fail_json(msg=msg)
+
+    if ssl_client_cert_key != '' and os.path.exists(ssl_client_cert_key) is not True:
+        msg = ("ssl_client_cert_key file: File not found")
+        module.fail_json(msg=msg)
 
     result = dict(
         changed=False,
@@ -565,6 +591,10 @@ def main():
             ssl_context.verify_mode = getattr(ssl_lib, module.params['ssl_cert_reqs'])
             if ssl_cert_reqs in ('CERT_REQUIRED', 'CERT_OPTIONAL'):
                 ssl_context.load_verify_locations(module.params['ssl_ca_certs'])
+            if ssl_client_cert != '':
+                ssl_context.load_cert_chain(certfile=ssl_client_cert, \
+                                            keyfile=ssl_client_cert_key if ssl_client_cert_key != '' else None, \
+                                            password=ssl_client_cert_pass if ssl_client_cert_pass != '' else None)
 
         sessions = get_read_and_write_sessions(login_host,
                                                login_port,
