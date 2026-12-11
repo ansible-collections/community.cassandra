@@ -1,0 +1,413 @@
+# Integration tests for table level permissions in cassandra_role
+# https://github.com/ansible-collections/community.cassandra/issues/311
+
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# ===========================================================
+
+- name: Create keyspace for table permission tests
+  community.cassandra.cassandra_keyspace:
+    name: tblperms
+    state: present
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+
+- name: Create tables for table permission tests
+  community.cassandra.cassandra_table:
+    name: "{{ item }}"
+    keyspace: tblperms
+    state: present
+    columns:
+      - id: int
+      - val: text
+    primary_key:
+      - id
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  loop:
+    - t1
+    - t2
+    - t3
+
+- name: Grant table permissions (check mode)
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - SELECT
+        t2:
+          - SELECT
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  check_mode: true
+  register: check
+
+- assert:
+    that:
+      - check.changed
+
+- name: Grant table permissions
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - SELECT
+        t2:
+          - SELECT
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: grant
+
+- assert:
+    that:
+      - grant.changed
+      - grant.table_permissions.revoke | length == 0
+      - grant.table_permissions.grant | sort == expected | sort
+  vars:
+    expected:
+      - "GRANT SELECT ON TABLE tblperms.t1 TO 'table_user'"
+      - "GRANT SELECT ON TABLE tblperms.t2 TO 'table_user'"
+      - "GRANT MODIFY ON TABLE tblperms.t2 TO 'table_user'"
+
+- name: Get table_user permissions
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+- name: Assert the table permissions were granted
+  assert:
+    that:
+      - "'(3 rows)' in perms.stdout"
+      - "'<table tblperms.t1> | SELECT' in perms_flat"
+      - "'<table tblperms.t2> | SELECT' in perms_flat"
+      - "'<table tblperms.t2> | MODIFY' in perms_flat"
+  vars:
+    perms_flat: "{{ perms.stdout | regex_replace('[ \t]+', ' ') }}"
+
+- name: Grant table permissions again (idempotent)
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - SELECT
+        t2:
+          - SELECT
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: again
+
+- assert:
+    that:
+      - not again.changed
+      - "'table_permissions' not in again"
+
+- name: table_user can read a table it was granted
+  ansible.builtin.shell: cqlsh --username table_user --password p4ssw0rd --execute "SELECT * FROM tblperms.t1"
+  register: read_t1
+
+- assert:
+    that:
+      - read_t1.rc == 0
+
+- name: table_user cannot read a table it was not granted
+  ansible.builtin.shell: cqlsh --username table_user --password p4ssw0rd --execute "SELECT * FROM tblperms.t3"
+  register: read_t3
+  ignore_errors: true
+
+- assert:
+    that:
+      - read_t3.rc != 0
+      - "'Unauthorized' in read_t3.stderr"
+
+- name: Leaving out table_permissions leaves table permissions untouched
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: untouched
+
+- assert:
+    that:
+      - not untouched.changed
+
+- name: Change table permissions - ALL PERMISSIONS on t1, drop t2, add t3 (check mode)
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - ALL PERMISSIONS
+        t3:
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  check_mode: true
+  register: change_check
+
+- name: Get table_user permissions after check mode
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+- name: Assert check mode reported the change but made none
+  assert:
+    that:
+      - change_check.changed
+      - "'(3 rows)' in perms.stdout"
+
+- name: Change table permissions - ALL PERMISSIONS on t1, drop t2, add t3
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - ALL PERMISSIONS
+        t3:
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: change
+
+- assert:
+    that:
+      - change.changed
+      - change.table_permissions.grant | sort == expected_grant | sort
+      - change.table_permissions.revoke | sort == expected_revoke | sort
+  vars:
+    expected_grant:
+      - "GRANT ALL PERMISSIONS ON TABLE tblperms.t1 TO 'table_user'"
+      - "GRANT MODIFY ON TABLE tblperms.t3 TO 'table_user'"
+    expected_revoke:
+      - "REVOKE SELECT ON TABLE tblperms.t2 FROM 'table_user'"
+      - "REVOKE MODIFY ON TABLE tblperms.t2 FROM 'table_user'"
+
+- name: Get table_user permissions
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+# 5.0+ grants UNMASK and SELECT_MASKED too with ALL PERMISSIONS
+- name: Assert the table permissions were changed
+  assert:
+    that:
+      - "'(' + expected_rows + ' rows)' in perms.stdout"
+      - "'<table tblperms.t1> | SELECT' in perms_flat"
+      - "'<table tblperms.t1> | MODIFY' in perms_flat"
+      - "'<table tblperms.t1> | ALTER' in perms_flat"
+      - "'<table tblperms.t1> | DROP' in perms_flat"
+      - "'<table tblperms.t1> | AUTHORIZE' in perms_flat"
+      - "'<table tblperms.t3> | MODIFY' in perms_flat"
+      - "'tblperms.t2' not in perms_flat"
+  vars:
+    perms_flat: "{{ perms.stdout | regex_replace('[ \t]+', ' ') }}"
+    expected_rows: "{{ '6' if cassandra_version in ['40x', '41x'] else '8' }}"
+
+- name: Change table permissions again (idempotent with ALL PERMISSIONS)
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - ALL PERMISSIONS
+        t3:
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: again
+
+- assert:
+    that:
+      - not again.changed
+
+- name: Narrow ALL PERMISSIONS on t1 to SELECT, with mixed case names
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      TblPerms:
+        T1:
+          - SELECT
+        t3:
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: narrow
+
+- name: Get table_user permissions
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+- name: Assert only SELECT is left on t1
+  assert:
+    that:
+      - narrow.changed
+      - narrow.table_permissions.grant | length == 0
+      - "'(2 rows)' in perms.stdout"
+      - "'<table tblperms.t1> | SELECT' in perms_flat"
+      - "'<table tblperms.t3> | MODIFY' in perms_flat"
+  vars:
+    perms_flat: "{{ perms.stdout | regex_replace('[ \t]+', ' ') }}"
+
+- name: Table and keyspace permissions together
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    keyspace_permissions:
+      mykeyspace1:
+        - SELECT
+    table_permissions:
+      tblperms:
+        t1:
+          - SELECT
+        t3:
+          - MODIFY
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: mixed
+
+- name: Get table_user permissions
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+- name: Assert keyspace permission added and table permissions kept
+  assert:
+    that:
+      - mixed.changed
+      - "'table_permissions' not in mixed"
+      - "'(3 rows)' in perms.stdout"
+      - "'<keyspace mykeyspace1> | SELECT' in perms_flat"
+      - "'<table tblperms.t1> | SELECT' in perms_flat"
+      - "'<table tblperms.t3> | MODIFY' in perms_flat"
+  vars:
+    perms_flat: "{{ perms.stdout | regex_replace('[ \t]+', ' ') }}"
+
+- name: Revoke all table permissions with an empty dict
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    keyspace_permissions:
+      mykeyspace1:
+        - SELECT
+    table_permissions: {}
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: revoke_all
+
+- name: Get table_user permissions
+  ansible.builtin.shell: cqlsh --username "{{ cassandra_admin_user }}" --password "{{ cassandra_admin_pwd }}" --execute "LIST ALL PERMISSIONS OF table_user"
+  register: perms
+
+- name: Assert only the keyspace permission is left
+  assert:
+    that:
+      - revoke_all.changed
+      - revoke_all.table_permissions.grant | length == 0
+      - revoke_all.table_permissions.revoke | length == 2
+      - "'(1 rows)' in perms.stdout"
+      - "'<keyspace mykeyspace1> | SELECT' in perms_flat"
+      - "'<table ' not in perms_flat"
+  vars:
+    perms_flat: "{{ perms.stdout | regex_replace('[ \t]+', ' ') }}"
+
+- name: Invalid table permission (CREATE is not a table permission)
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        t1:
+          - CREATE
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: invalid
+  ignore_errors: true
+
+- assert:
+    that:
+      - invalid.failed
+      - "'invalid permission CREATE for tblperms.t1' in invalid.msg"
+
+- name: Table permissions not given as a dict of tables
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    table_permissions:
+      tblperms:
+        - SELECT
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: invalid
+  ignore_errors: true
+
+- assert:
+    that:
+      - invalid.failed
+      - "'keyspace tblperms must be a dict of tables' in invalid.msg"
+
+- name: Permission on a table that does not exist
+  community.cassandra.cassandra_role:
+    name: table_user
+    password: p4ssw0rd
+    state: present
+    login: true
+    keyspace_permissions:
+      mykeyspace1:
+        - SELECT
+    table_permissions:
+      tblperms:
+        nosuchtable:
+          - SELECT
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: missing_table
+  ignore_errors: true
+
+- assert:
+    that:
+      - missing_table.failed
+
+- name: Remove table_user
+  community.cassandra.cassandra_role:
+    name: table_user
+    state: absent
+    login_user: "{{ cassandra_admin_user }}"
+    login_password: "{{ cassandra_admin_pwd }}"
+  register: remove
+
+- assert:
+    that:
+      - remove.changed
