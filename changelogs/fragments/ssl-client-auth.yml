@@ -1,0 +1,2 @@
+minor_changes:
+  - cassandra_keyspace, cassandra_role, cassandra_table - new options ssl_client_auth, ssl_client_cert, ssl_client_cert_key and ssl_client_cert_pass to connect to the cluster with client side SSL certificates (mutual TLS).

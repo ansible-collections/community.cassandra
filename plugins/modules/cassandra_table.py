@@ -39,21 +39,25 @@ options:
     type: str
     default: ''
   ssl_client_auth:
-    type: str
+    type: bool
     description: Uses client side SSL certificates
     default: False
+    version_added: 2.1.0
   ssl_client_cert:
     type: str
     description: The client SSL file.
     default: ''
+    version_added: 2.1.0
   ssl_client_cert_key:
     type: str
     description: The client SSL key file. Not needed if you use bundled PEM file in `ssl_client_cert`
     default: ''
+    version_added: 2.1.0
   ssl_client_cert_pass:
     type: str
     description: The client SSL key file password.
     default: ''
+    version_added: 2.1.0
   login_host:
     description: The Cassandra hostname.
     type: list
@@ -499,7 +503,7 @@ def main():
             ssl_ca_certs=dict(type='str', default=''),
             ssl_client_auth=dict(type='bool', default=False),
             ssl_client_cert=dict(type='str', default=''),
-            ssl_client_cert_key=dict(type='str', default=''),
+            ssl_client_cert_key=dict(type='str', default='', no_log=True),
             ssl_client_cert_pass=dict(type='str', default='', no_log=True),
             login_host=dict(type='list', elements='str'),
             login_port=dict(type='int', default=9042),
@@ -571,7 +575,7 @@ def main():
 
     if ssl_client_auth is True:
         if ssl_client_cert != '':
-            if  os.path.exists(ssl_client_cert) is not True:
+            if os.path.exists(ssl_client_cert) is not True:
                 msg = ("ssl_client_cert certificate: File not found")
                 module.fail_json(msg=msg)
         else:
@@ -600,12 +604,15 @@ def main():
         ssl_context = None
         if ssl is True:
             ssl_context = SSLContext(PROTOCOL_TLS_CLIENT)
+            # PROTOCOL_TLS_CLIENT enables check_hostname by default; it must be
+            # off so that verify_mode can be set to CERT_NONE
+            ssl_context.check_hostname = False
             ssl_context.verify_mode = getattr(ssl_lib, module.params['ssl_cert_reqs'])
             if ssl_cert_reqs in ('CERT_REQUIRED', 'CERT_OPTIONAL'):
                 ssl_context.load_verify_locations(module.params['ssl_ca_certs'])
             if ssl_client_auth is True and ssl_client_cert != '':
-                ssl_context.load_cert_chain(certfile=ssl_client_cert, \
-                                            keyfile=ssl_client_cert_key if ssl_client_cert_key != '' else None, \
+                ssl_context.load_cert_chain(certfile=ssl_client_cert,
+                                            keyfile=ssl_client_cert_key if ssl_client_cert_key != '' else None,
                                             password=ssl_client_cert_pass if ssl_client_cert_pass != '' else None)
 
         sessions = get_read_and_write_sessions(login_host,
