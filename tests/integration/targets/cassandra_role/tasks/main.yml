@@ -861,3 +861,6 @@
 
 - name: Import testa for issue 284
   import_tasks: 284.yml
+
+- name: Import tasks for issue 311
+  import_tasks: 311.yml

@@ -1,0 +1,2 @@
+minor_changes:
+  - cassandra_role - add the ``table_permissions`` option to grant and revoke permissions on individual tables (https://github.com/ansible-collections/community.cassandra/issues/311).

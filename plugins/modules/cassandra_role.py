@@ -96,6 +96,21 @@ options:
       - Valid permissions at keyspace level are as follows; ALL PERMISSIONS, CREATE, ALTER, AUTHORIZE, DROP, MODIFY, SELECT
       - A special key 'all_keyspaces' can be supplied to assign permissions to all keyspaces.
     type: dict
+  table_permissions:
+    description:
+      - Grant privileges on individual tables.
+      - Specify keyspaces as keys of this dict, then tables as keys of each keyspace,
+        with the permissions supplied as a list to the table keys.
+      - Valid permissions at table level are as follows; ALL PERMISSIONS, ALTER, AUTHORIZE, DROP, MODIFY, SELECT,
+        UNMASK, SELECT_MASKED. UNMASK and SELECT_MASKED require Cassandra 5.0 or later.
+      - Keyspace and table names are matched case-insensitively, as unquoted CQL identifiers are.
+      - Table permissions held directly by the role, but not listed here, are revoked.
+        Set to an empty dict to revoke all table permissions.
+      - When not supplied, the default, table permissions are left untouched.
+      - To grant permissions on all the tables of a keyspace use I(keyspace_permissions).
+      - The tables must exist.
+    type: dict
+    version_added: 2.1.0
   roles:
     description:
       - One or more roles to grant to this user or role.
@@ -176,6 +191,23 @@ EXAMPLES = r'''
         - "EXECUTE" # Same as GRANT SELECT, EXECUTE ON mydummy TO rhys;
       all_keyspaces:
         - "SELECT" # Same as GRANT SELECT ON ALL KEYSPACES TO rhys;
+
+- name: Create a user with permissions on specific tables
+  community.cassandra.cassandra_role:
+    name: reporting
+    password: 'secret'
+    state: present
+    login: yes
+    keyspace_permissions:
+      mydummy:
+        - "SELECT" # All tables in mydummy
+    table_permissions:
+      mykeyspace:
+        mytable:
+          - "SELECT" # Same as GRANT SELECT ON TABLE mykeyspace.mytable TO reporting;
+        audit:
+          - "SELECT"
+          - "MODIFY"
 '''
 
 
@@ -192,6 +224,17 @@ cql:
    WITH SUPERUSER = true /
    AND LOGIN = true /
    AND PASSWORD = 'XXXXXXXX'"
+permissions:
+  description: The keyspace permission statements run, or that would be run in check mode.
+  returned: when keyspace permissions changed
+  type: dict
+  sample: {"grant": ["GRANT SELECT ON KEYSPACE rhys TO 'app_user'"], "revoke": []}
+table_permissions:
+  description: The table permission statements run, or that would be run in check mode.
+  returned: when table permissions changed
+  type: dict
+  sample: {"grant": ["GRANT SELECT ON TABLE rhys.users TO 'app_user'"], "revoke": []}
+  version_added: 2.1.0
 role:
   description: The role operated on.
   returned: on success
@@ -593,6 +636,107 @@ def build_role_permissions(session,
     return perms_dict
 
 
+TABLE_PERMISSIONS = [
+    "ALL PERMISSIONS",
+    "ALTER",
+    "AUTHORIZE",
+    "DROP",
+    "MODIFY",
+    "SELECT",
+    "UNMASK",
+    "SELECT_MASKED",
+]
+
+# What a table resource shows in LIST ALL OF after GRANT ALL PERMISSIONS ON TABLE.
+# 5.0+ also grants UNMASK and SELECT_MASKED, so this is checked as a subset.
+TABLE_ALL_PERMISSIONS = set(["ALTER", "AUTHORIZE", "DROP", "MODIFY", "SELECT"])
+
+
+def normalise_table_permissions(table_permissions):
+    '''
+    Validates the table_permissions parameter and flattens it.
+
+    table_permissions - {keyspace: {table: [permission, ...]}}
+
+    Returns - {(keyspace, table): set of permissions}
+    Raises - ValueError with a message for the user
+    '''
+    desired = {}
+    for keyspace, tables in table_permissions.items():
+        if not isinstance(tables, dict):
+            raise ValueError("table_permissions: keyspace {0} must be a dict of "
+                             "tables, each with a list of permissions.".format(keyspace))
+        for table, permissions in tables.items():
+            if not isinstance(permissions, list):
+                raise ValueError("table_permissions: {0}.{1} must be a list "
+                                 "of permissions.".format(keyspace, table))
+            for permission in permissions:
+                if permission not in TABLE_PERMISSIONS:
+                    raise ValueError("table_permissions: invalid permission {0} for {1}.{2}. "
+                                     "Valid permissions are: {3}".format(permission,
+                                                                         keyspace,
+                                                                         table,
+                                                                         ", ".join(TABLE_PERMISSIONS)))
+            key = (str(keyspace).lower(), str(table).lower())
+            desired.setdefault(key, set()).update(permissions)
+    return desired
+
+
+def current_table_permissions(role_permissions, role):
+    '''
+    Table permissions held directly by the role, from the rows of LIST ALL OF.
+    Permissions inherited from granted roles are ignored.
+
+    Returns - {(keyspace, table): set of permissions}
+    '''
+    current = {}
+    for row in role_permissions:
+        if row['role'] != role:
+            continue
+        resource = row['resource'].strip()
+        if resource.startswith('<table ') and resource.endswith('>'):
+            keyspace, sep, table = resource[len('<table '):-1].partition('.')
+            if sep:
+                current.setdefault((keyspace, table), set()).add(row['permission'].strip())
+    return current
+
+
+def build_table_permissions(current, desired, role):
+    '''
+    current - {(keyspace, table): set of permissions} held by the role
+    desired - {(keyspace, table): set of permissions} from the module
+
+    Returns - {"grant": [cql, ...], "revoke": [cql, ...]}
+    '''
+    perms_dict = {
+        "grant": [],
+        "revoke": []
+    }
+    for (keyspace, table) in sorted(desired.keys()):
+        held = current.get((keyspace, table), set())
+        for permission in sorted(desired[(keyspace, table)]):
+            if permission == "ALL PERMISSIONS":
+                missing = not TABLE_ALL_PERMISSIONS.issubset(held)
+            else:
+                missing = permission not in held
+            if missing:
+                perms_dict['grant'].append("GRANT {0} ON TABLE {1}.{2} TO '{3}'".format(permission,
+                                                                                        keyspace,
+                                                                                        table,
+                                                                                        role))
+    for (keyspace, table) in sorted(current.keys()):
+        wanted = desired.get((keyspace, table), set())
+        if "ALL PERMISSIONS" in wanted:
+            continue
+        for permission in sorted(current[(keyspace, table)]):
+            if permission not in wanted:
+                perms_dict['revoke'].append("REVOKE {0} ON TABLE {1}.{2} FROM '{3}'".format(permission,
+                                                                                            keyspace,
+                                                                                            table,
+                                                                                            role))
+    return perms_dict
+
+
 def process_role_permissions(session,
                              keyspace_permissions,
                              role):
@@ -659,6 +803,7 @@ def main():
             options=dict(type='dict'),
             data_centres=dict(type='dict', aliases=['data_centers']),
             keyspace_permissions=dict(type='dict', no_log=False),
+            table_permissions=dict(type='dict', no_log=False),
             roles=dict(type='list', elements='str'),
             update_password=dict(type='bool', default=False),
             debug=dict(type='bool', default=False),
@@ -690,6 +835,7 @@ def main():
     options = module.params['options']
     data_centres = module.params['data_centres']
     keyspace_permissions = module.params['keyspace_permissions']
+    table_permissions = module.params['table_permissions']
     roles = module.params['roles']
     debug = module.params['debug']
     consistency_level = module.params['consistency_level']
@@ -728,6 +874,12 @@ def main():
             if not validate_keyspace_permissions(keyspace_permissions):
                 module.fail_json(msg=("Invalid permission provided in the "
                                  "keyspace_permission parameter."))
+        desired_table_permissions = None
+        if table_permissions is not None:
+            try:
+                desired_table_permissions = normalise_table_permissions(table_permissions)
+            except ValueError as excep:
+                module.fail_json(msg=str(excep))
         auth_provider = None
         if login_user is not None:
             auth_provider = PlainTextAuthProvider(
@@ -876,6 +1028,21 @@ def main():
                         session_w.execute(g)
                 result['permissions'] = cql_dict
                 result['changed'] = True
+
+            if desired_table_permissions is not None:
+                current = current_table_permissions(list_role_permissions(session_r, role),
+                                                    role)
+                table_dict = build_table_permissions(current,
+                                                     desired_table_permissions,
+                                                     role)
+                if len(table_dict['grant']) > 0 or len(table_dict['revoke']) > 0:
+                    if not module.check_mode:
+                        for r in table_dict['revoke']:
+                            session_w.execute(r)
+                        for g in table_dict['grant']:
+                            session_w.execute(g)
+                    result['table_permissions'] = table_dict
+                    result['changed'] = True
 
             # Process roles
             roles_dict = build_role_grants(session_r,
